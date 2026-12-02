@@ -76,11 +76,17 @@ class Table
      *          ② 左孩子的 is_root 置 0、parent 指向根页；
      *          ③ 传入的 right_child（分裂产生的右半页）parent 也指向根页；
      *          ④ 根页原地重新初始化为 INTERNAL：num_keys=1、cell0=(左孩子最大键, 左孩子)、right_child=右半页。
+     *          ⑤ 若被拷到新页的原本是内部节点（根分裂发生在内部节点层），
+     *             它自己原来的孩子们 parent 仍指着旧地址，必须逐个改指新页。
      * @param right_child 新根的 right child 页号，即分裂产生的右半页
-     * @pre 根页（root_page_num）当前的 num_cells 是分裂后的左半数据，且尚未变成内部节点
+     * @pre 根页（root_page_num）当前的 num_cells/num_keys 是分裂后的左半数据，且尚未变成内部节点
      * @post 根页类型变为 INTERNAL、is_root=1、parent=INVALID_PAGE_NUM；
-     *       左孩子与右孩子的 parent 都等于 root_page_num
+     *       左孩子与右孩子的 parent 都等于 root_page_num；
+     *       内部节点被搬走时，其全部直接孩子（含 right_child）的 parent 等于新页号
      * @note 根页号固定为 0，因此不需要“以哪个节点为主”的参数
+     * @note 第 ⑤ 步只在"根分裂发生在内部节点层"时才执行——叶子层没有孩子，无需处理。
+     *       漏掉这一步会让多层树里部分孩子的 parent 指回旧页，后续 next_leaf_page 上溯、
+     *       以及分裂时找父节点都会走错。
      */
     void create_new_root(uint32_t right_child)
     {
@@ -91,7 +97,7 @@ class Table
         char* right_child_node = pager->get_page(right_child);
         //迁移0页的内容
        std::memcpy(new_node,zero_node,PAGE_SIZE);
-        //更改新叶节点的is root、parent pointer
+        //更改新节点的is root、parent pointer
         write_is_root(new_node, false);
         write_parent_pointer(new_node, root_page_num);
         //更改right child的parent pointer
@@ -102,6 +108,26 @@ class Table
         uint32_t cell_key = get_max_key(new_page);
         internal_node_write_key(zero_node, 0,cell_key);
         internal_node_write_child(zero_node,0,new_page);
+
+        //第 ⑤ 步：如果被搬到新页的原本是内部节点，它是带孩子的，
+        //这些孩子的 parent 目前还指着「旧的根本」= 现在的新根页，必须逐个改指新页。
+        //叶子节点没有孩子，不会进入这个分支。
+        if(read_node_type(new_node) == NodeType::INTERNAL)
+        {
+            //先处理 right_child：它不在 cell 数组里，单独一条
+            uint32_t new_num_keys = internal_node_read_num_keys(new_node);
+            uint32_t new_right_child_page = internal_node_read_right_child(new_node);
+            char* new_right_child_node = pager->get_page(new_right_child_page);
+            write_parent_pointer(new_right_child_node, new_page);
+            //再处理 cell[i] 里的每个孩子，倒序无所谓，这里对所有孩子都改一遍
+            for(int32_t i = new_num_keys - 1;i >=0 ;--i)
+            {
+                uint32_t child_page = internal_node_read_child(new_node, i);
+                char* child_node = pager->get_page(child_page);
+                write_parent_pointer(child_node, new_page);
+            }
+        }
+        
     }
 
     /**
@@ -193,14 +219,7 @@ class Table
             
         }
     }
-
-    public:
-    uint32_t root_page_num{0};//根节点页的位置
-    std::unique_ptr<Pager> pager;//页处理器实例
-    
-
-
-    /**
+        /**
      * @brief 叶节点分裂并插入函数
      * @details 
      * @pre 调用前该页的 num_cells 必须恰好等于 @Node.hpp 中的 LEAF_NODE_MAX_CELLS（即已写满）
@@ -297,19 +316,254 @@ class Table
             return;
         }
         //如果旧节点不是根节点
-        //更新父节点中的数据
-        //[TODO]   
+        //把「旧页的分界键修正」+「新页登记」一并交给 update_parent_cell 处理，
+        //它内部会先用页号在父节点里找到旧页、把键改成变小后的值，再插入新页。
         else 
         {
-            throw std::runtime_error("Need to implement updating parent after split\n");
-            exit(1);
+            update_parent_cell(page_num,new_page_num);
         }
     }
 
     /**
+     * @brief 内部节点分裂：把满的内部节点拆成两页，并把新插入的 (k, child) 放到正确的一页
+     * @details 与叶子分裂同构，区别在于内部节点的 cell 是「键 + 子页号」，拆分时还要维护孩子们的 parent。
+     *          步骤：
+     *          ① 新页初始化：parent 沿用旧页（根分裂时由 create_new_root 改成根页号），
+     *             right_child 先直接继承旧页的 right_child；
+     *          ② 把「旧页原有的 INTERNAL_NODE_MAX_CELLS 条 cell + 新插入的这一条」共 MAX+1 条，
+     *             按 key 顺序分配：前 LEFT 条留旧页、后 RIGHT 条进新页；
+     *          ③ 写两页的 num_keys；
+     *          ④ 新页里所有孩子的 parent 改指新页（含它的 right_child）；
+     *          ⑤ 旧页原来的最后一个孩子被挤到新页那边后，旧页少一个孩子，
+     *             于是把旧页最后一个 cell 的 child 提升为旧页的新 right_child，num_keys 再减一；
+     *          ⑥ 旧页是根 → create_new_root；否则 → update_parent_cell（顺带修正旧页在父里的键）。
+     *
+     * @note 为什么用 i % INTERNAL_NODE_SPLIT_LEFT_COUNT 算新位置：
+     *       迁移是从大下标往小下标倒着走的，i 落在后半段时，它在目标页里的编号
+     *       正好等于 i 减去 LEFT 的倍数，取模即可，不需要额外变量记录已写条数。
+     * @note 第 ⑤ 步是内部节点分裂独有的：B+ 树的不变量是「n 条键 ⟺ n+1 个孩子」，
+     *       旧页少了一条 cell，就必须少一个孩子，否则键与孩子数对不上。
+     *
+     * @param page_num 需要分裂的内部节点页号
+     * @param cell_num 新 cell 应插入的位置（由 internal_node_find_idx 得到）
+     * @param k        新 cell 的键
+     * @param child    新 cell 指向的子页号
+     * @pre  page_num 的 num_keys 已达到 INTERNAL_NODE_MAX_CELLS
+     * @post 旧页与新页都满足「键数 = 孩子数 - 1」，所有孩子的 parent 指向各自所属的页
+     */
+    void internal_node_split_and_insert(uint32_t page_num , uint32_t cell_num , uint32_t k, uint32_t child)
+    {
+        char* old_node = pager->get_page(page_num);
+        uint32_t new_page = pager->get_unused_page();
+        char* new_node = pager->get_page(new_page);
+
+        //① 新页的 parent：非根时与旧页同级（同一个父亲）；是根时先填旧页号，
+        //   随后 create_new_root 会把它改成新的根页号（仍然是 page_num，因为根页号固定为 0）
+        bool is_root = read_is_root(old_node);
+        uint32_t new_parent;
+        if(is_root)
+        {
+            new_parent = page_num;
+        }
+        else 
+        {
+            new_parent = read_parent_pointer(old_node);
+        }
+
+        //right_child 先继承旧页的，第 ⑤ 步会把旧页的 right_child 换成另一个孩子
+        internal_node_initialize(new_node,{.parent_pointer = new_parent,.right_child = internal_node_read_right_child(old_node)});
+        
+        //② 倒序迁移 MAX+1 条（旧页 MAX 条 + 新插入 1 条），i 同时充当"源位置"与"分界判断"
+        for(int32_t i = INTERNAL_NODE_MAX_CELLS; i >= 0;--i)
+        {
+            //确定当前cell的写入位置
+            char* destination_node;
+            uint32_t destination_page;
+            //如果是前半部分
+            //目标为旧节点
+            if(i < INTERNAL_NODE_SPLIT_LEFT_COUNT)
+            {
+                destination_node = old_node;
+                destination_page = page_num;
+            }
+            //如果是后半部分
+            //目标是新节点
+            else
+            {
+                destination_node = new_node;
+                destination_page = new_page;
+            }
+
+            //提前计算迁移后cell在node中的编号
+            //使用取模方法：i 在后半段时 i % LEFT 就是它在目标页里的下标
+            uint32_t index_within_node = i % INTERNAL_NODE_SPLIT_LEFT_COUNT;
+
+            //获取具体写入的目标地址，cell的地址
+            char* destination = internal_node_cell(destination_node, index_within_node);
+            
+            //当前位置就是要插入的新 cell：直接写键与孩子，不搬旧数据
+            if(i == cell_num)
+            {
+                internal_node_write_key(destination_node, index_within_node, k);
+                internal_node_write_child(destination_node, index_within_node, child);
+            }
+            //当前位置在新 cell 之后：源数据要跳过被新 cell 挤开的那一格，所以取 i-1
+            else if (i < cell_num)
+            {
+                std::memcpy(destination,internal_node_cell(old_node, i),INTERNAL_NODE_CELL_SIZE);
+            }
+            //当前位置在新 cell 之前：源数据与目标位置一一对应
+            else
+            {
+                std::memcpy(destination,internal_node_cell(old_node, i - 1),INTERNAL_NODE_CELL_SIZE);
+            }
+        
+        }
+
+        //③ 写两页的键数：前 LEFT 条留旧页、后 RIGHT 条进新页
+        //注意：左半部分进的是 old_node，右半部分进的是 new_node，
+        //所以 old 写 LEFT、new 写 RIGHT，写反了在 LEFT==RIGHT 时看不出来
+        internal_node_write_num_keys(old_node, INTERNAL_NODE_SPLIT_LEFT_COUNT);
+        internal_node_write_num_keys(new_node, INTERNAL_NODE_SPLIT_RIGHT_COUNT);
+
+        //④ 新页里的孩子（含它的 right_child）都换了父亲，parent 全部改指 new_page。
+        //   不做这一步，这些孩子的 parent 会指回旧页，之后上溯/分裂都会走错。
+        write_parent_pointer(pager->get_page(internal_node_read_right_child(new_node)), new_page);
+        for(int32_t i = INTERNAL_NODE_SPLIT_RIGHT_COUNT - 1;i >= 0;--i)
+        {
+            uint32_t child_page = internal_node_read_child(new_node, i);
+            char* child_node = pager->get_page(child_page);
+            write_parent_pointer(child_node, new_page);
+        }
+
+        //⑤ 旧页原来有 LEFT 条 cell、LEFT+1 个孩子；第 ② 步只保留了前 LEFT 条 cell，
+        //   少了的那一个孩子正好是「旧页最后一条 cell 所指的孩子」。
+        //   于是把它提升为旧页的新 right_child，再把 num_keys 减一，
+        //   这样旧页仍然是「n 条键 + n+1 个孩子」。
+        uint32_t old_right_child_page = internal_node_read_child(old_node, INTERNAL_NODE_SPLIT_LEFT_COUNT - 1);
+        internal_node_write_right_child(old_node, old_right_child_page);
+        uint32_t old_num_keys = internal_node_read_num_keys(old_node);
+        internal_node_write_num_keys(old_node, old_num_keys - 1);
+
+        //⑥ 分裂的这页是根 → 造新根；否则把这页的新兄弟登记到父节点
+        //   （update_parent_cell 内部会先修正旧页在父节点里的分界键）
+        if(is_root)
+        {
+            create_new_root(new_page);
+        }
+        else
+        {
+            update_parent_cell(page_num,new_page);
+        }
+        
+    }
+
+    /**
+     * @brief 把一个分裂出来的新页登记到父节点，并修正旧页在父节点里的分界键
+     * @details 分裂之后父节点要知道两件事，顺序不能反：
+     *          ① 旧页的最大键变小了，父节点里那条 (旧键 → 旧页) 必须改成 (新最大键 → 旧页)；
+     *          ② 新页要作为一条新的 (新页最大键 → 新页) 登记进来；
+     *             若新页的最大键比当前 right_child 还大，则新页接任 right_child，
+     *             原 right_child 降级成一条普通 cell。
+     *
+     * @note 为什么第 ① 步要用「页号」在父节点里找，而不是用「旧键」二分：
+     *       本函数被调用时旧页已经分裂完，get_max_key(old_page) 拿到的是变小后的值，
+     *       用旧键去二分的前提——"父节点里的键此刻仍然精确"——恰恰是这次要修的东西。
+     *       用页号扫一遍 child 数组（最多 510 次整数比较）不依赖键的正确性，更稳。
+     * @note 为什么必须先 ① 后 ②：
+     *       若先插新页，internal_node_find_idx(parent, 新页最大键) 会先命中旧页那条
+     *       还没改的旧键，于是新 cell 被插到旧页左边，父节点的键序当场错乱。
+     * @note old_page 是父节点的 right_child 时跳过 ①：right_child 不存键，
+     *       它会在 ② 的降级分支里被写成一条普通 cell，那时写入的键正好是它的真实最大键。
+     *
+     * @param old_page 发生分裂的原页（叶子或内部节点都适用）
+     * @param new_page 分裂产生的新页
+     * @pre  old_page 与新页共享同一个父节点
+     * @post 父节点的每个 cell 键都精确等于对应子树的最大 rowid；
+     *       新页在父节点里有明确归属（cell 或 right_child 其一）
+     */
+    void update_parent_cell(uint32_t old_page,uint32_t new_page)
+    {
+        //需要将哪页更新到父节点
+        //获取需要更新父节点的那页
+        char* new_node = pager->get_page(new_page);
+        uint32_t new_max_key = get_max_key(new_page);
+        //实际插入的cell值
+        //先初始化为当前这页
+        uint32_t insert_key = new_max_key;
+        uint32_t insert_child = new_page;
+
+        //获取传入的这页的父节点
+        uint32_t parent_page = read_parent_pointer(new_node);
+        char* parent_node = pager->get_page(parent_page);
+        
+        //读取父节点的右孩子的最大key值并比较大小
+        uint32_t parent_right_child = internal_node_read_right_child(parent_node);
+        uint32_t parent_right_child_max_key = get_max_key(parent_right_child);
+     
+        //① 先修正旧页在父节点里的分界键。
+        //为什么必须做：分裂把旧页的右半搬走了，旧页的最大键变小了，
+        //而父节点里登记的仍是分裂前那个大键。不修的话：
+        //   - 父节点会出现两条键相同的 cell（旧页、新页各一条）
+        //   - 查找会把本该落在新页的键路由到旧页，最终可能返回一个"非最右叶子的末尾位置"
+        //   - select 依赖键序遍历，会永远走不到 end()，表现为死循环
+        //定位方式：扫 child 数组比页号，不用键二分（详见函数头的 @note）
+        if(old_page != parent_right_child)
+        {
+            for(int32_t i = internal_node_read_num_keys(parent_node) - 1;i >= 0;--i)
+            {
+                uint32_t child = internal_node_read_child(parent_node, i);
+                if(child == old_page)
+                {
+                    uint32_t max_key = get_max_key(child);
+                    internal_node_write_key(parent_node, i, max_key);
+                    break;
+                }
+            }
+        }
+
+        //② 再登记新页：如果新页的最大key值大于父节点当前 right_child 的最大key，
+        //说明新页应该接任 right_child，而原 right_child 降级成一条普通 cell 插进去
+        if(new_max_key > parent_right_child_max_key)
+        {
+            insert_key = parent_right_child_max_key;
+            insert_child = parent_right_child;
+            internal_node_write_right_child(parent_node, new_page);
+        }  
+
+
+        //获取父节点的目前的cell数量
+        //获取插入内容需要插入的位置
+        uint32_t parent_num_keys = internal_node_read_num_keys(parent_node);
+        uint32_t cell_num = internal_node_find_idx(parent_node, insert_key);
+        
+        //父节点也满了：先分裂父节点，再由它把这条 cell 放到该去的一侧
+        if(parent_num_keys >= INTERNAL_NODE_MAX_CELLS)
+        {
+            
+            internal_node_split_and_insert(parent_page, cell_num, insert_key, insert_child);
+        }
+        //父节点还有空间：直接插在定位到的位置
+        else
+        {
+            internal_node_insert(parent_node, cell_num, insert_key, insert_child);
+        }
+
+    }
+
+    public:
+    uint32_t root_page_num{0};//根节点页的位置
+    std::unique_ptr<Pager> pager;//页处理器实例
+    
+
+
+    /**
      * @brief Table的迭代器
-     * @details 提供了 STL 迭代器所需的 traits，但尚未跨页；reference 是值语义（Row）
-     * @warning 写入操作不支持*it，必须使用write函数写入
+     * @details 提供 STL 迭代器所需的 traits，对外表现为「按 key 升序逐行遍历整张表」，
+     *          内部跨页靠 Table::next_leaf_page（父指针上溯 + 下潜到最左叶子）。
+     *          reference 是值语义（Row）：operator* 每次反序列化一份副本返回。
+     * @warning 写入操作不支持 *it，必须使用 write() 写入；
+     *          遍历期间不得修改树结构（插入/分裂会使已持有的迭代器失效）。
      */
     class iterator
     {

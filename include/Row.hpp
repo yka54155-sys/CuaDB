@@ -40,7 +40,7 @@ constexpr uint32_t ID_OFFSET = 0;//row.id 的偏移量，也就是row.id在一�
 constexpr uint32_t USERNAME_OFFSET = ROW_ID_SIZE + ID_OFFSET;//row.username的偏移开头量，使用方法同上，因为需要在实际内存中紧随id其后，所以计算方法是 ROW_ID_SIZE + ID_OFFSET，也就是 ID 这一块区域的后面就是 username 的开头
 constexpr uint32_t EMAIL_OFFSET = USERNAME_OFFSET + ROW_USERNAME_SIZE;//同上
 constexpr uint32_t PAGE_SIZE= 4096;//一页 4096 字节（SQLite 的默认页大小）。页越大扇出越大、树越矮，它也是页缓存与文件读写的最小单位
-constexpr uint32_t TABLE_MAX_PAGE = 100;//页缓存数组长度（自定义）。每页最多 13 行，所以全库上限约 1150 行——容量瓶颈在这里，不在 B+ 树
+constexpr uint32_t TABLE_MAX_PAGE = 200000;//页缓存数组长度（自定义）。每页最多 13 行，所以全库上限约 1150 行——容量瓶颈在这里，不在 B+ 树
 
 
 /**

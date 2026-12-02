@@ -12,7 +12,7 @@
         1. Leaf Node
         2. Internal Node
         两种Node的头部（header）有相同的定义，也就是Common node header，也有不同的定义，Leaf Node Header,Internal Node Header
-        两种Node的身体部分（body）定义不同，Leaf Node Body是key + value ， Internal Node Nody是key + child
+        两种Node的身体部分（body）定义不同，Leaf Node Body是key + value ， Internal Node Body是key + child
  */
  
  /**

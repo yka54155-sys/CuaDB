@@ -34,7 +34,7 @@ enum class StatementType
 using st = StatementType;//StatementType缩写为st
 
 //SQL语句关键字与语句类型的映射表，新增语句时必须在这里登记
-inline std::unordered_map<std::string, StatementType> StatmentToken = 
+inline std::unordered_map<std::string, StatementType> StatementToken = 
 {
     {"select",st::SELECT},
     {"delete",st::DELETE},
@@ -184,10 +184,10 @@ class Statement
     StatementResult TokenExist(const std::string& token)
     {
         //使用unordered_map的find在已定义的StatementToken里寻找有没有这个token
-        auto p = StatmentToken.find(token);
+        auto p = StatementToken.find(token);
 
         //如果迭代器为end说明这是没有定义的token
-        if(p == StatmentToken.end())
+        if(p == StatementToken.end())
         {
             return StatementResult::UNRECOGNIZED_COMMAND;
         }
@@ -227,7 +227,7 @@ class Statement
         result = TokenExist(token);
         if(result == StatementResult::SUCCESS)
         {
-            type = StatmentToken[token];
+            type = StatementToken[token];
         }
         else
         {
