@@ -3,13 +3,6 @@
 #include "Table.hpp"
 #include"std.hpp"
 #include"Node.hpp"
-#include <cstddef>
-#include <cstdint>
-#include <cstdlib>
-#include <functional>
-#include <memory>
-#include <optional>
-#include <unordered_map>
 /**
  * @brief MetaCommand.hpp 用于定义有关CuaDB的元命令的各种函数和常量以及类
  * 
@@ -84,20 +77,18 @@ class MetaCommand
     }
 
     /**
-     * @brief '.btree'的实际执行函数
-     * @details 打印根页的内容，内部借用了 @Node.hpp 的 leaf_node_print
-     * @param table 需要打印的table
-     * @return MetaResult 通常返回SUCCESS
-     * @warning 只打印根页，而且固定用 leaf_node_print 解释。
-     *          根变成内部节点之后（发生过分裂），打印出来的
-     *          "Node cell number" 其实是 num_keys，结构是错的；
-     *          多层树要改为递归打印
+     * @brief '.btree' 元命令的执行函数
+     * @details 调用 Table::btree_print，以非递归先序遍历打印整棵 B+ 树：
+     *          内部节点打印“页号 + key 范围”，叶子打印“页号 + key 范围 + 逐条 cell”。
+     *          缩进层数由每个节点在树中的高度决定，叶子刻意多缩进一级。
+     * @param table 需要打印的 table
+     * @return MetaResult 恒为 SUCCESS
+     * @note 输出行数随树规模线性增长（十万行约上万行输出），函数本身不设深度或行数上限，
+     *       大库建议把输出重定向到文件
      */
     static MetaResult MetaBTree(Table& table)
     {
-        char* node = table.pager->get_page(table.root_page_num);
-        std::cout << "Tree:\n";
-        leaf_node_print(node);
+        table.btree_print(std::cout);
         return MetaResult::SUCCESS;
     }
     

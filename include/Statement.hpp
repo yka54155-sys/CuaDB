@@ -1,12 +1,6 @@
 #pragma once
-#include"../include/std.hpp"
-#include"../include/Table.hpp"
-#include <algorithm>
-#include <functional>
-#include <istream>
-#include <sstream>
-#include <stdexcept>
-#include <unordered_map>
+#include"Table.hpp"
+#include"std.hpp"
 #include"Row.hpp"
 
 //Statement执行后的可能的结果

@@ -1,11 +1,6 @@
 #pragma once
 #include"std.hpp"
 #include"Row.hpp"
-#include <cstdint>
-#include <fstream>
-#include<filesystem>
-#include <stdexcept>
-#include <string_view>
 
 /**
  * @brief 

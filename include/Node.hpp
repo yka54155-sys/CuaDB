@@ -1,9 +1,5 @@
 #pragma once
 #include"std.hpp"
-#include <cstdint>
-#include <cstring>
-#include <limits>
-#include <stdexcept>
 #include"Row.hpp"
 
 /**
@@ -492,22 +488,7 @@ inline void leaf_node_insert(char* node, uint32_t cell_num,uint32_t key,const Ro
     return min_index;
 }
 
-/**
- * @brief 打印一个leaf node的辅助函数，目前只能按顺序打印一个节点中的key值
- * 
- * @param node 打印的节点
- */
-inline void leaf_node_print(char* node)
-{
-    uint32_t num_cells = leaf_node_read_num_cells(node);
-    std::cout << "Node cell number: " << num_cells << "\n";
-    for(uint32_t i = 0;i < num_cells;++i)
-    {
-        std::cout << "-- " << i << " : " << leaf_node_read_key(node, i);
-        std::cout << "\n";
-    }
-    
-}
+
 /**
  * @brief 读取internal node的num keys值
  * 

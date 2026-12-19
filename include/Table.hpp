@@ -1,24 +1,22 @@
 #pragma once
 #include "Node.hpp"
 #include"Row.hpp"
-#include <cassert>
-#include <cstddef>
-#include <cstdint>
-#include <cstdlib>
-#include <cstring>
-#include <fstream>
-#include <ios>
-#include <iterator>
-#include <memory>
-#include <stdexcept>
-#include <string_view>
-#include<filesystem>
 #include"Pager.hpp"
+#include"std.hpp"
 /**
  * @brief 此文件为CuaDB项目中的表管理器
  * 
  */
 
+ /**
+  * @brief 用于打印B+树时的辅助结构体
+  * @details 每帧都存储高度和页号，通过高度输出前置空格
+  */
+struct BTreePrintFrame
+{
+    uint32_t height;//记录当前帧的所在高度
+    uint32_t page;//当前帧的页号
+};
 
  /**
   * @brief 表管理器
@@ -67,6 +65,40 @@ class Table
         }
 
         throw std::runtime_error("Table::get_max_key: Unknown node type.");
+    }
+    
+    /**
+     * @brief 获取某一页的最小key值
+     * @details 与 get_max_key 搭配可以得到该节点（子树）的 key 范围：
+     *          一路沿 child[0] 下潜，到达最左叶子后取它的 0 号 cell 的 key
+     * @param page_num 获取最小key值得页号
+     * @return uint32_t 最小key值
+     * @warning 空叶子（num_cells == 0）没有 key，会越界读取；调用前需保证子树非空
+     */
+    [[nodiscard]] uint32_t get_min_key(uint32_t page_num)
+    {
+        //获取页号
+        uint32_t page = page_num;
+        //循环迭代下潜
+        while(1)
+        {
+            //将页号转换为节点地址
+            char* node = pager->get_page(page);
+            
+            //如果这页是leaf 
+            //直接返回0号cell得key值
+            if(read_node_type(node) == NodeType::LEAF)
+            {
+                return leaf_node_read_key(node, 0);
+            }
+            //如果是internal
+            //进入internal的0号child
+            else
+            {
+                page = internal_node_read_child(node, 0);
+            }
+
+        }
     }
 
     /**
@@ -551,6 +583,65 @@ class Table
 
     }
 
+    /**
+     * @brief 打印internal node节点情况
+     * @details 与leaf_node_print配合供btree_print使用
+     * @pre frame.page 指向的必须是 internal 节点（由 btree_print 判断类型后调用）
+     * @param out 输出位置
+     * @param frame 需要打印的节点情况
+     */
+    void internal_node_print(std::ostream& out,const BTreePrintFrame& frame)
+    {
+        //通过frame计算前置空格数量
+        std::string space = "";
+        for(uint32_t i = 0; i < frame.height;++i)
+        {
+            space += "  ";
+        }
+        out << space;//打印前置空格
+
+        //打印节点情况,例：|_ p0 internal node : 1~100
+        //包括页号，节点类型和key值范围
+        out << std::format("|_ p{} internal node : {}~{}\n",frame.page,get_min_key(frame.page),get_max_key(frame.page));
+    }
+
+    /**
+     * @brief 打印leaf node节点情况
+     * @details 与internal_node_print配合供btree_print使用
+     * @pre frame.page 指向的必须是 leaf 节点（由 btree_print 判断类型后调用）
+     * @param out 输出位置
+     * @param frame 需要打印的节点情况
+     */
+    void leaf_node_print(std::ostream& out,const BTreePrintFrame& frame)
+    {
+        //获取节点地址
+        char* node = pager->get_page(frame.page);
+
+        //计算前置空格数量
+        std::string space = "";
+        for(uint32_t i = 0; i < frame.height;++i)
+        {
+            space += "  ";
+        }
+
+        //打印前置空格
+        out << space;
+
+        //打印leaf node 的情况，例：|_ p1 leaf node : 1~7
+        //包括页号，节点类型、key值范围
+        out << std::format("|_ p{} leaf node : {} ~ {}\n",frame.page,get_min_key(frame.page),get_max_key(frame.page));
+        
+        //打印leaf node 的cell
+        //格式：|- 0 : 1
+        //cell号 ： key值
+        for(uint32_t i = 0;i < leaf_node_read_num_cells(node);++i)
+        {
+            out << space;
+            out << std::format("  |- {} : {}\n",i,leaf_node_read_key(node, i));
+        }
+        
+    }
+
     public:
     uint32_t root_page_num{0};//根节点页的位置
     std::unique_ptr<Pager> pager;//页处理器实例
@@ -913,4 +1004,70 @@ class Table
 
         
     }
+
+    /**
+     * @brief 打印整个表中的B+树，供 .btree 元命令使用
+     * @details 非递归先序遍历（显式栈）：
+     *          - 弹出栈顶节点后立即打印它（先序：父在子之前输出）
+     *          - 若为内部节点，把它的孩子压回栈：先压 right_child，
+     *            再按 child[n-1] → child[0] 的倒序压 cell 里的孩子，
+     *            这样弹出顺序就是 child[0]、child[1]……right_child，即从左到右
+     *          - 叶子不压任何东西，因此栈空即整棵树遍历结束
+     * @param out 输出目标，可为 std::cout、文件流或字符串流
+     * @note 叶子刻意比同层内部节点多缩进一级（视觉上让 cell 明细从属于叶子），
+     *       所以两层树（根 + 叶）的输出会呈现三段缩进
+     * @note 不设输出深度或行数上限，大库请把 out 重定向到文件
+     */
+    void btree_print(std::ostream& out)
+    {
+        //创建帧栈来用于遍历树
+        std::vector<BTreePrintFrame> stack;
+        
+        //从根开始遍历
+        stack.push_back({.height = 0 , .page = root_page_num});
+        
+        //当栈不为空的时候就说明树还没有遍历完
+        while(!stack.empty())
+        {
+            //获取栈顶元素
+            //对当前栈顶元素进行类型判断
+            BTreePrintFrame stack_top = stack.back();
+            char* node = pager->get_page(stack_top.page);
+
+            //如果栈顶元素是leaf
+            if(read_node_type(node) == NodeType::LEAF)
+            {
+                //先将栈顶元素推出
+                //然后打印当前这个推出的元素
+                stack.pop_back();
+                //叶子刻意多缩进一级：让 cell 明细在视觉上从属于叶子节点。
+                //同层内部节点用 stack_top.height，这里的 +1 不是笔误
+                leaf_node_print(out, {.height = stack_top.height + 1, .page = stack_top.page});
+            }
+
+            //如果栈顶元素是internal
+            else
+            {
+                //先将栈顶元素推出
+                //然后打印当前这个推出的元素
+                stack.pop_back();
+                internal_node_print(out, stack_top);
+
+                //因为是internal，当打印完栈顶元素并推出后
+                //获取该内部节点的键数（也就是 cell 数）；孩子数 = 键数 + 1，right_child 单独处理
+                //然后将此internal的孩子依次推进栈
+                uint32_t num_childs = internal_node_read_num_keys(node);
+                //先推右孩子
+                //孩子的height值等于刚才栈顶元素的height+1
+                stack.push_back({.height = stack_top.height + 1 ,.page = internal_node_read_right_child(node)});
+                //然后自下向上将孩子推入栈
+                for(int32_t i = num_childs - 1;i >= 0;--i)
+                {
+                    stack.push_back({.height = stack_top.height + 1 , .page = internal_node_read_child(node,i)});
+                }    
+            }
+        }
+        
+    }
 };
+
