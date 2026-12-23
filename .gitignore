@@ -1,11 +1,12 @@
 /build
 /bin
-/test
+/scratch
 /.vscode
 /.cache
 /.claude
 /tool/read_db
 /tool/read_db.exe
+/tests/out
 .gitignore
 build.lua
 in.sql
@@ -19,3 +20,4 @@ write_in.lua
 !README.md
 !测试日志.md
 
+/tests/out/
