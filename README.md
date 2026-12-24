@@ -71,71 +71,26 @@ CuaDB > .exit
 
 ### 阶段 1 · 页格式换成 SQLite 标准（🚧 进行中，分支 `feature/pagefmt`，目标 `v0.4.0`）
 
-分 9 步，按依赖顺序推进；每步单独可验，做完一步再进下一步。
+- [ ] 文件头（100 字节）：魔数、页大小、读写版本、reserved、payload 分数、页数、freelist 首页与页数、schema cookie、schema 格式号、缓存大小、最大根页、文本编码、用户版本、应用 ID、版本有效号
+  - 验收：与 `sqlite3` 空库前 100 字节逐字节一致
+- [ ] 页头与页类型：13（表叶子）/ 5（表内部），页头 8 / 12 字节（内部页多一个最右孩子指针）
+  - 验收：读 `sqlite3` 库，页头各字段与 `hexdump` 对照
+- [ ] 槽目录：页头之后的 2 字节 cell 指针数组，按 rowid 升序；cell 内容从页尾向前生长
+  - 验收：cell 数、指针顺序、cell 内容起点与 `sqlite3` 一致
+- [ ] cell 格式：叶子 = payload 长度 varint + rowid varint + payload（+ 溢出页号 4 字节）；内部 = 左孩子 4 字节 + rowid varint
+  - 验收：不溢出的短记录与溢出的长记录，各与 `sqlite3` 逐字节对照
+- [ ] 记录编码：varint（1~9 字节，7 位/字节）+ serial type（0=NULL、1~6=整数、7=浮点、8=0、9=1、≥12 偶数=blob / 奇数=text）
+  - 验收：各类型写入后用 `typeof` / `quote` 核对取值
+- [ ] payload 局部分数与 overflow 链：`maxLocal = usable-35`、`minLocal = (usable-12)*32/255-23`，链尾页号填 0
+  - 验收：3 000 字节长行，`sqlite3` 可读本项目的库，本项目也可读 sqlite3 的长行
+- [ ] freeblock 链与整理：块首地址 + 长度、相邻块合并、碎片阈值 60 字节后 `defragment`
+  - 验收：反复删插后页内无碎片残留，`sqlite3` 打开无异常
+- [ ] 去掉页头 `is_root` / `parent`，跨页遍历改为游标路径栈（`Cursor` 保存根到叶的页号与 cell 下标）
+  - 验收：`find`、迭代器、`next_leaf_page` 改为基于游标后，T01–T04、T13–T17 通过
+- [ ] 工具与测试更新：`tool/read_db` 解析新格式、新增与本机 `sqlite3` 的 hexdump 对照脚本、测试日志补阶段 1 用例
+  - 验收：原有 T01–T34 全量回归通过
 
-**1.1 文件头（100 字节）**
-
-- 字段：`SQLite format 3\0` 魔数、页大小、读/写格式版本、reserved 长度、payload 分数、页数、
-  freelist 首页与页数、schema cookie、schema 格式号、默认缓存大小、最大根页号、文本编码、
-  用户版本、增量 vacuum、应用 ID、版本有效号、写入方 SQLite 版本号
-- 验收：用 `sqlite3` 建一个空库，与自己的空库前 100 字节逐字节一致
-
-**1.2 页头与页类型**
-
-- 页类型：13（表叶子）/ 5（表内部）；索引页 10 / 2 暂不做
-- 叶子页头 8 字节：页类型、首个空闲块、cell 数、cell 内容起点、碎片字节数
-- 内部页头 12 字节：在叶子基础上追加 4 字节「最右孩子」指针
-- 验收：读 `sqlite3` 生成的库，页头各字段与 `hexdump` 逐项对照
-
-**1.3 槽目录（cell 指针数组）**
-
-- 位于页头之后，每项 2 字节，按 rowid 升序排列
-- cell 内容从页尾向前生长，页头记录「cell 内容起点」作为边界
-- 验收：插入后 cell 数、指针顺序、内容起点都正确，且与 `sqlite3` 一致
-
-**1.4 cell 格式**
-
-- 表叶子 cell：payload 长度 varint + rowid varint + payload + 溢出页号（4 字节，仅溢出时存在）
-- 表内部 cell：左孩子页号（4 字节）+ rowid varint
-- 验收：一条不溢出的小记录、一条溢出的长记录，各与 `sqlite3` 逐字节对照
-
-**1.5 记录编码（varint + serial type）**
-
-- varint：1~9 字节，每字节 7 位，最高位为续位，第 9 字节占满 8 位
-- serial type：0=NULL；1~6=整数（1/2/3/4/6/8 字节）；7=浮点；8=整数 0；9=整数 1；
-  ≥12 偶数=blob、奇数=text，长度由 `(n-12)/2` 或 `(n-13)/2` 计算
-- 验收：各类型写入后用 `sqlite3` 的 `typeof` / `quote` 核对取值
-
-**1.6 payload 与 overflow 链**
-
-- 局部分数公式：`maxLocal = usable - 35`，`minLocal = (usable - 12) * 32 / 255 - 23`
-- 溢出页：cell 内 4 字节页号指向下一页，链尾页号填 0
-- 验收：3 000 字节长行插入后 `sqlite3` 能正确读出，反向读取 sqlite3 的长行也正确
-
-**1.7 空闲块与整理**
-
-- freeblock 链：块首地址 + 长度，相邻块自动合并
-- 碎片阈值 60 字节，超过则整页 `defragment`（重排 cell）
-- 验收：反复删插后页内无碎片残留，`sqlite3` 打开无异常
-
-**1.8 用游标替换 `parent` 指针**
-
-- 删掉页头里的 `is_root` / `parent`
-- 新增 `Cursor`：保存从根到叶的路径栈（每层页号 + cell 下标），承担跨页前进与回溯
-- 迭代器、`find`、`next_leaf_page` 改为基于游标实现
-- 验收：T01–T04、T13–T17 在新格式下重跑通过
-
-**1.9 工具与测试更新**
-
-- `tool/read_db` 改为解析 SQLite 页格式（页头、槽目录、cell、溢出链）
-- 新增「与本机 `sqlite3` 库 hexdump 对照」的脚本
-- 测试日志补充阶段 1 用例；原有 T01–T34 保持通过
-
-**阶段验收**
-
-- 与真实 `sqlite3` 库逐字段 hexdump 对照通过
-- 1 000 行随机插入 + 3 000 字节长行：`sqlite3` 能直接读本项目的库，本项目也能读 sqlite3 的库
-- 原有 T01–T34 全部通过（回归）
+验收：与真实 `sqlite3` 库逐字段 hexdump 对照通过；1 000 行随机插入 + 3 000 字节长行双向可读；原有 T01–T34 全部通过。
 
 ### 阶段 2 · 缓冲区与删除（`v0.5–v0.6`）
 
