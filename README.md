@@ -1,23 +1,21 @@
 # 当前分支：feature/btree
 
-⚠️ 本分支正在把存储层从「列表版」迁移到「B+ 树」。**这里不是稳定版本**，稳定版在 `main`。
+## 状态：已完成（`v0.3.0`）
 
-## 目标
-
-把存储结构从「整表按行数组保存」改为「4KB 定长页 + B+ 树索引」：
-内部节点访问器 → 根分裂 → 递归查找 → 迭代器跨页 → 父节点挂接 → 内部节点分裂 → 结构可视化。
+把存储层从「整表按行数组保存」改为「4KB 定长页 + B+ 树索引」，并补齐结构打印、检查工具与自动化测试。
+下一阶段（页格式换成 SQLite 标准）在 `feature/pagefmt`。
 
 ## 已完成
 
 **B+ 树主体**
 
-- 内部节点访问器、`leaf_node_insert`、`internal_node_insert`（含"新孩子当最右 → 原 right_child 降级"）
+- 内部节点访问器、`leaf_node_insert`、`internal_node_insert`（含“新孩子当最右 → 原 right_child 降级”）
 - `Table::create_new_root()`：根分裂；根分裂发生在内部节点层时，同步修正被搬到新页的全部孩子的 parent
 - `Table::find()`：循环下降，支持任意层内部节点（`idx == num_keys` 走 `right_child`）
 - `Table::begin()` / `Table::end()`：分别下潜到最左 / 最右叶子
 - `Table::next_leaf_page()`：靠父指针上溯、用分界键定位兄弟、再下潜到最左叶子
-- `operator++`：页内前进 → 本叶末尾跳下一页 → 全表末尾把 `cell_num` 置为 `num_cells` 归位到 `end()`
-- `get_max_key()`：叶子取最后一条 key，内部节点沿 `right_child` 递归到底
+- `operator++`：页内前进 → 本叶末尾跳下一页 → 全表末尾归位到 `end()`
+- `get_max_key()` / `get_min_key()`：叶子取端点 key，内部节点沿 `right_child` / `child[0]` 递归到底
 - `Table::update_parent_cell(old_page, new_page)`：非根分裂后
   先用页号在父节点里定位旧页、把分界键改成新最大键，再登记新页（必要时降级原 right_child）
 - `Table::internal_node_split_and_insert()`：内部节点按 LEFT/RIGHT 拆分，
@@ -25,84 +23,84 @@
 
 **结构可视化**
 
-- `Table::btree_print()`：显式栈非递归**先序遍历**，弹出即打印；
-  内部节点按 `right_child → child[n-1..0]` 倒序压栈，保证从左到右输出；叶子不压栈，栈空即结束
-- `Table::internal_node_print()`：页号 + key 范围（`get_min_key` / `get_max_key`）
-- `Table::leaf_node_print()`：页号 + key 范围 + 逐条 cell
-- `.btree` 元命令改为调用 `btree_print`；叶子刻意多缩进一级，便于把 cell 明细与节点视觉分层
+- `Table::btree_print()`：显式栈非递归**先序遍历**；内部节点按 `right_child → child[n-1..0]` 倒序压栈，
+  保证从左到右输出；叶子不压栈，栈空即结束
+- `Table::internal_node_print()`：页号 + key 范围
+- `Table::leaf_node_print()`：页号 + key 范围 + 逐条 cell；叶子刻意多缩进一级
+- `.btree` 元命令调用上述实现
 
-**工具与文档**
+**工具与测试**
 
-- `tool/read_db.cpp`：按页类型 dump 页头、cell、key 与行内容；已接入 CMake（`bin/read_db`）
-- `测试日志.md`：环境表、判定公式、T01–T34 用例清单、缺陷登记表、未覆盖项、历史缺陷记录
+- `tool/read_db.cpp`：按页类型 dump 页头、cell、key 与行内容，接入 CMake
+- `tests/`：Lua 测试框架（`run_all.lua` + 8 个分组文件 + `lua_lib/lib.lua`），
+  跨 Windows / Linux，期望文件比较与结构不变量断言并用
+- `测试日志.md`：环境、判定公式、T01–T34 结果、缺陷登记、未覆盖项
 
 ## 验收结果
 
-### 数据与结构（独立检查器 + `.btree` 双重核对）
+### 自动化（`cd tests && lua run_all.lua`，两平台均 8/8 组通过）
 
-| 插入方式 | 插入量 | 键不匹配 | 键序错 | 孤儿页 | `select` |
-|---|---|---|---|---|---|
-| 升序 / 降序 / 交错 / 随机 | 200 | 0 | 0 | 0 | 行数一致、严格递增 |
-| 升序 / 降序 / 交错 / 随机 | 2 000 | 0 | 0 | 0 | 一致 |
-| 随机 | 20 000 | 0 | 0 | 0 | 一致 |
-| 升序 / 随机 | 100 000 | 0 | 0 | 0 | 100 000 行、递增 |
+| 组 | 用例 | 结果 |
+|---|---|---|
+| T01–T04 | 升序 / 降序 / 交错 / 随机，各 200 条 | 4/4 通过，`select` 输出与期望逐字节一致 |
+| T05–T07 | 2 000 / 20 000 / 100 000 条随机 | 3/3 通过，行数、递增、无重复、首尾正确 |
+| T08–T12 | 空库 / 1 / 13 / 14（根分裂）/ 20 条 | 5/5 通过；13 条 1 叶子，14 条 1 内部 + 2 叶子 |
+| T13–T17 | `.btree` 结构不变量 | 5/5 通过：cell 合计 = 行数、叶子范围连续、范围自洽、内部范围层叠、页号唯一 |
+| T20–T21 | 重开后 `select` / `.btree` | 2/2 通过，与首次逐字节一致 |
+| T25–T27 | `.btree` / `.constant` / 元命令带空格 | 3/3 通过（第三项为 XFAIL，仍是 UNRECOGNIZED） |
+| T28–T32 | 重复主键 / 超长 / 含空格 / 空字段 / 未知 SQL | 5/5 通过，均不崩溃 |
+| T33–T34 | 10 万条插入 / 查询 | 2/2 通过：约 1 s、库 42.6 MB（10 896 页）、查询 < 1 s |
 
-> 降序与随机插入会触发中间/左侧叶子分裂，是父节点分界键的主要验证路径；
-> 升序插入只覆盖「right_child 降级」这一条分支。
-
-### `.btree` 输出核对
-
-| 检查项 | 结果 |
-|---|---|
-| 遍历顺序 | 先序、从左到右 |
-| 缩进层级 | 2 万行：`0 / 2 / 6` 三段（叶子额外一级） |
-| 内部节点范围 | 父范围 = 子范围并集，兄弟不重叠 |
-| 叶子范围 | 连续递增，最后一项上界 = 最大 key |
-| 数量互证 | 所有 leaf 的 cell 明细条数之和 = `select` 行数 |
-| 页号唯一 | 每个页号只出现一次 |
-
-### 构建与平台
+### 手工（需改常量重编译或切构建配置）
 
 | 项 | 结果 |
 |---|---|
-| Debug 构建 | 通过，0 warning |
-| Release 构建（`-O3`、`NDEBUG`） | 通过，2 万行随机插入无崩溃、`select` 正确 |
-| 小扇出（`INTERNAL_NODE_MAX_CELLS = 3`） | 200 行：失败 0、`select` 200、四层树、结构正确 |
+| T18–T19 小扇出（`INTERNAL_NODE_MAX_CELLS = 3`） | 200 条 0 失败，四层树（13 internal + 28 leaf），改回 510 后复跑通过 |
+| T22 Debug 构建 | 通过，0 error / 0 warning |
+| T23 Release 构建冒烟 | 通过，`-O3` + `NDEBUG` 下 2 万条随机插入无崩溃 |
+| T24 Linux 构建 | 通过，全量测试在同一平台跑通 |
 
-## 待办
+### 规模数据
 
-- [ ] 按 `测试日志.md` 的 T01–T34 逐项测试并填写结果
-- [ ] 版本收尾：合并回 `main` 并打 `v0.3.0`
+| 行数 | 叶子数 | 内部节点 | 库大小 |
+|---|---|---|---|
+| 2 000 | 217 | 1 | 864 KB |
+| 20 000 | 2 164 | 9 | 8 692 KB |
+| 100 000 | 10 896 页合计 | — | 43 584 KB |
 
-## 已知隐患
+## 已知限制
 
-- **不变量**：内部节点 `cell[i].key` 必须精确等于 `child[i]` 子树的最大 rowid。
-  插入本身不会破坏它（按"第一个 ≥ k"路由，能落入某孩子的键必然不超过它的分界键；
-  只有最右孩子才会变大，而最右孩子不存键）。**分裂必须维护它**：旧页最大值变小要改键，
-  新页要插入一条 `(新页最大键, 新页)` 的 cell。遗漏的后果不是崩溃而是静默错误：
-  父节点出现重复键 → 查找路由到错误的子树 → `find` 返回非最右叶子的末尾位置（触发 `key()` 断言），
-  或叶子键序被破坏导致 `select` 永远走不到 `end()`（死循环）。
-- `find()` 未命中的"插入位置"与 `end()` 恰好相等，这个等式依赖**没有删除**。
-  实现删除后 `num_cells` 位置会出现在非最右叶子，必须改用 `INVALID_PAGE_NUM` 作哨兵。
-- `next_leaf_page()` 依赖页头的 `parent` 指针；删除后可能出现空叶子
-  （`get_max_key` 会对空叶子断言），届时定位方式需与删除/合并一起重做。
-- 页缓存无淘汰：`Pager` 把访问过的页全部常驻内存（`pages[TABLE_MAX_PAGE]`）。
-  百万行实测约 143k 页 / 560 MB 文件 / 581 MB 峰值内存；`TABLE_MAX_PAGE` 现为 200000，
-  按当前页密度约 140 万行后越界。
-- 分裂固定 7/7（叶子），顺序插入时页利用率约 54%（约 7 行/页）。
-- `.btree` 输出没有深度或行数上限，十万行库约有上万行输出，建议重定向到文件。
-- `get_min_key()` 对空叶子会越界读取（空叶子没有 key），当前依赖“树中没有空叶子”这一前提。
-- 测试库必须新建。复用旧库会把上一轮遗留的页当成这一轮的结果。
+- 超长字段（username > 32、email > 256 字节）被静默截断，无长度校验
+- 字段不能含空格：`insert` 按空格切分，含空格会字段错位
+- 空库执行 `.btree` 触发断言（`get_max_key: leaf node is empty`），Debug 下 abort
+- 元命令区分尾随空格，`.btree ` 返回 UNRECOGNIZED
+- 页缓存无淘汰：访问过的页全部常驻内存，百万行约 143k 页 / 581 MB；`TABLE_MAX_PAGE` 为 200000，约 140 万行后越界
+- 叶子分裂固定 7/7，顺序插入时页利用率约 54%
+- 写盘发生在析构阶段，异常终止（SIGINT/SIGPIPE/崩溃）会丢数据
+- `.btree` 输出无深度/行数上限，大库会产生上万行输出
+- **不变量**：内部节点 `cell[i].key` 必须等于 `child[i]` 子树最大 rowid；分裂时必须维护它，
+  否则表现为父节点重复键 → 路由错误 → `find` 返回非法位置或 `select` 死循环（不是崩溃，是静默错误）
 
-## 合并到 main 的步骤
+## 下一分支
 
-1. 完成「待办」两项（测试日志填完）
-2. `git push origin feature/btree`
-3. `git checkout main && git pull`
-4. `git merge feature/btree`
-5. 遇到 `CONFLICT (add/add): README.md` 属正常现象，保留 main 的版本：
+`feature/pagefmt`：页格式换成 SQLite 标准
+
+- 100 字节文件头（魔数、页大小、页数、freelist、schema cookie）
+- 页类型 13 / 5，页头 8 / 12 字节，槽目录（2 字节 cell 指针）
+- serial type + varint、payload 局部分数公式、overflow 链
+- freeblock 链 + 碎片阈值 + 整理
+- 去掉 `is_root` / `parent`，跨页遍历改游标路径栈
+
+验收：与真实 `sqlite3` 库逐字段 hexdump 对照通过；1 000 行与 3 000 字节长行正确。
+
+## 合并到 main
+
+1. `git push origin feature/btree`
+2. `git checkout main && git pull`
+3. `git merge feature/btree`
+4. `README.md` 冲突属正常现象，保留 main 的版本：
    `git checkout --ours README.md && git add README.md && git commit`
-6. 在 main 上重新构建并跑一次冒烟（200 条 + 2 万条 + `.btree`），确认合并没丢改动
-7. `git push`
-8. `git tag -a v0.3.0 -m "B+ 树：插入/分裂/查找/跨页遍历/结构打印通过验收"` 然后 `git push origin v0.3.0`
-9. 从 main 拉出下一分支：`git checkout -b feature/pagefmt`
+5. 在 main 上重新构建并跑 `cd tests && lua run_all.lua`，确认合并没丢改动
+6. `git push origin main`
+7. `git tag -a v0.3.0 -m "B+ 树：插入/分裂/查找/跨页遍历/结构打印通过验收"` 然后 `git push origin v0.3.0`
+8. `git checkout -b feature/pagefmt`
